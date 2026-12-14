@@ -14,7 +14,8 @@ pub const CONTENT: &[i32] = &[
     // Signer-owned definitions, including shared publications. Project membership
     // grants no ownership over its repositories; their events remain excluded.
     30175, 30176, 30178, 30030, 30180, 30621,
-    // Private per-viewer state: only the trusted relay's matching d/p snapshot.
+    // Channel meeting definitions (this fork's NIP-CM extension), owned by their signer.
+    30624, // Private per-viewer state: only the trusted relay's matching d/p snapshot.
     30622, 1063,
     // NIP-PM pin and unpin commands. A recent one keeps its ID and timestamp
     // (`crate::pins::keeps_replay_record`).
@@ -124,6 +125,8 @@ pub const STORED_ELSEWHERE: &[i32] = &[1984, 42000];
 /// Ephemeral kinds (NIP-01: 20000–29999). The relay never stores them.
 pub const NOT_STORED: &[i32] = &[
     20001, 20002, 20003, 22242, 24134, 24200, 24242, 24243, 24245, 24810, 27235, 28936,
+    // This fork's huddle screen and camera frames.
+    24811, 24812,
 ];
 
 /// Unregistered kinds that old data can still hold. Content deletes them.

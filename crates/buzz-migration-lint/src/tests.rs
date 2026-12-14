@@ -423,14 +423,14 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
             Some(("migrations/0056_", ": UPDATE")),
         ),
         (
-            "missing lock_timeout in 0066 is exempt",
-            |f| Fixture::prepend(&f.file_with_prefix("migrations", "0066_"), "SELECT 1;\n"),
+            "missing lock_timeout in 0067 is exempt",
+            |f| Fixture::prepend(&f.file_with_prefix("migrations", "0067_"), "SELECT 1;\n"),
             None,
         ),
         (
-            "missing lock_timeout in 0067",
-            |f| Fixture::prepend(&f.file_with_prefix("migrations", "0067_"), "SELECT 1;\n"),
-            Some(("migrations/0067_", ": docs/database.md Rule 6")),
+            "missing lock_timeout in 0068",
+            |f| Fixture::prepend(&f.file_with_prefix("migrations", "0068_"), "SELECT 1;\n"),
+            Some(("migrations/0068_", ": docs/database.md Rule 6")),
         ),
         (
             "missing lock_timeout in gateway 0006 is exempt",

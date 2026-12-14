@@ -185,13 +185,13 @@ mod tests {
     fn runtime_image_installs_pre_receive_hook_tools() {
         let dockerfile = include_str!("../../../../../Dockerfile");
         let runtime_stage = dockerfile
-            .split("FROM ${RUNTIME_BASE_IMAGE} AS runtime-base\n")
+            .split("FROM debian:${DEBIAN_VERSION}-slim AS runtime")
             .nth(1)
-            .expect("Dockerfile should have a shared runtime stage");
+            .expect("Dockerfile should have a runtime stage");
         let runtime_setup = runtime_stage
-            .split("COPY --from=web-builder")
+            .split("COPY --from=builder")
             .next()
-            .expect("runtime stage should copy web assets after package setup");
+            .expect("runtime stage should copy built artifacts after package setup");
 
         for tool in ["curl", "openssl"] {
             assert!(
