@@ -2,6 +2,9 @@
 #![warn(missing_docs)]
 //! Typed boolean and integer feature flags for Buzz server components.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 use buzz_core::{CommunityId, PublicKey};
 
 pub mod environment;
@@ -77,6 +80,16 @@ pub trait FlagEvaluator: Send + Sync {
     /// Implementations must return [`IntegerFlag::default`] whenever no valid
     /// integer value is available, including provider absence or failure.
     fn evaluate_int(&self, flag: IntegerFlag, context: &EvaluationContext) -> i64;
+
+    /// Whether the provider has its flag values yet. A provider that fetches
+    /// them remotely returns `false` until its first data arrives, and
+    /// meanwhile answers every evaluation with the declared default, so a
+    /// consumer that must not act on a default before the operator's value is
+    /// known can wait for `true`. Providers that hold their values from
+    /// construction keep this default, `true`.
+    fn initialized(&self) -> bool {
+        true
+    }
 }
 
 /// Static evaluator that should return each flag's declared default.

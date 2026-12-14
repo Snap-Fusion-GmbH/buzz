@@ -9,6 +9,7 @@ description = "Core types, event verification, and filter matching for Buzz"
 
 [features]
 test-utils = []
+http-client = ["dep:reqwest"]
 
 [dependencies]
 base64     = { workspace = true }
@@ -27,9 +28,12 @@ subtle            = { workspace = true }
 zeroize           = { workspace = true }
 percent-encoding  = "2.3"
 url               = { workspace = true }
-h264-reader = "0.9"
+reqwest           = { workspace = true, optional = true }
+h264-reader       = "0.9"
+
+# NO default tokio, NO sqlx, NO redis, NO axum — zero default I/O dependencies
+# (`http-client` is opt-in for crates that already depend on reqwest)
 
 [dev-dependencies]
+tokio = { workspace = true }
 openh264 = "0.9"
-
-# NO tokio, NO sqlx, NO redis, NO axum — zero I/O dependencies

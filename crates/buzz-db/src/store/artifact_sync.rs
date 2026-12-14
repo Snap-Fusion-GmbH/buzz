@@ -1,6 +1,6 @@
 //! Indexed artifact changes. Each page reads current authority on the writer.
-use crate::{Db, DbError, Result};
-use buzz_core::{artifact::ArtifactQuery, CommunityId, StoredEvent};
+use crate::{Db, DbError, Result, Scope};
+use buzz_core::{artifact::ArtifactQuery, StoredEvent};
 use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
@@ -33,25 +33,32 @@ pub struct Candidate {
 
 impl Db {
     /// Read server time and the community's access-policy recovery boundary.
+    ///
+    /// Scope: [`Scope::Home`].
     pub async fn artifact_sync_boundary(
         &self,
-        community: CommunityId,
+        scope: Scope,
     ) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+        let community = scope.home_key()?;
         sqlx::query_as("SELECT clock_timestamp(),artifact_policy_modified_at FROM communities WHERE id=$1 AND deletion_state='active' AND deleted_at IS NULL")
             .bind(community.as_uuid()).fetch_optional(&self.pool).await?
             .ok_or_else(|| DbError::InvalidData("artifact sync community unavailable".into()))
     }
 
     /// Find at most one page plus one look-ahead row, without a channel roster.
+    ///
+    /// Scope: any community scope. A query with `h` channels passes
+    /// [`Scope::Channels`]; one without passes [`Scope::Community`].
     pub async fn artifact_sync_candidates(
         &self,
-        community: CommunityId,
+        scope: Scope,
         reader: &[u8],
         since: Option<DateTime<Utc>>,
         until: DateTime<Utc>,
         after: Option<&Position>,
         query: &ArtifactQuery,
     ) -> Result<Vec<Candidate>> {
+        let community = scope.community_key()?;
         let connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::SubscriptionHistory,
@@ -108,13 +115,18 @@ impl Db {
 
     /// Return current matching events for bounded known identities.
     /// Omitted identities have the same unavailable meaning for every cause.
+    ///
+    /// Scope: any community scope (lookup by artifact id). A query with `h`
+    /// channels passes [`Scope::Channels`]; one without passes
+    /// [`Scope::Community`].
     pub async fn artifact_sync_current(
         &self,
-        community: CommunityId,
+        scope: Scope,
         reader: &[u8],
         query: &ArtifactQuery,
         ids: &[Uuid],
     ) -> Result<Vec<StoredEvent>> {
+        let community = scope.community_key()?;
         if ids.len() > PAGE_ROWS {
             return Err(DbError::ArtifactSyncLimit);
         }
@@ -133,6 +145,7 @@ impl Db {
         sqlx::query("SET LOCAL statement_timeout='2s'")
             .execute(&mut *tx)
             .await?;
+        // scope-lint: manual: predicates() pushes WHERE e.community_id=$; joins/subqueries match it
         let mut qb = QueryBuilder::new("SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id FROM events e ");
         super::artifact_query::predicates(&mut qb, community, reader, query);
         qb.push(" AND a.artifact_id=ANY(").push_bind(ids).push(")");
@@ -170,7 +183,8 @@ WITH readable AS NOT MATERIALIZED (
       AND (c.channel_type::text=ANY($11) OR c.id=ANY($9))
       AND ((c.visibility='open' AND (NOT c.unlisted OR c.id=ANY($9))) OR EXISTS (
         SELECT 1 FROM channel_members m WHERE m.community_id=c.community_id
-        AND m.channel_id=c.id AND m.pubkey=$2 AND m.removed_at IS NULL))
+        AND m.channel_id=c.id AND m.pubkey=$2 AND m.removed_at IS NULL
+        AND m.role::text <> 'writer'))
 ), changes AS (
     SELECT a.modified_at AS at,1 AS source,a.artifact_id::text AS id,
            a.artifact_id,NULL::uuid AS removed_channel
@@ -183,7 +197,8 @@ WITH readable AS NOT MATERIALIZED (
     SELECT m.sync_modified_at,0,m.channel_id::text,NULL::uuid,m.channel_id
     FROM channel_members m WHERE m.community_id=$1 AND m.pubkey=$2
       AND $3::timestamptz IS NOT NULL AND m.sync_modified_at >= $3
-      AND m.sync_modified_at <= $4 AND m.removed_at IS NOT NULL
+      AND m.sync_modified_at <= $4
+      AND (m.removed_at IS NOT NULL OR m.role::text = 'writer')
       AND (NOT $12::boolean OR m.channel_id=ANY($9))
       AND NOT EXISTS (SELECT 1 FROM readable r WHERE r.id=m.channel_id)
     UNION ALL
@@ -191,6 +206,7 @@ WITH readable AS NOT MATERIALIZED (
     FROM channel_members m JOIN artifact_heads a
       ON a.community_id=m.community_id AND a.channel_id=m.channel_id
     WHERE m.community_id=$1 AND m.pubkey=$2 AND m.removed_at IS NULL
+      AND m.role::text <> 'writer'
       AND $3::timestamptz IS NOT NULL AND m.sync_modified_at >= $3
       AND m.sync_modified_at <= $4 AND a.channel_id IN (SELECT id FROM readable)
       AND (cardinality($8::text[])=0 OR a.artifact_type=ANY($8))

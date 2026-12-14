@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use buzz_db::relay_members::RelayMember;
+use buzz_db::{relay_members::RelayMember, Scope};
 use chrono::{DateTime, Utc};
 use futures_util::{stream, StreamExt};
 use nostr::PublicKey;
@@ -154,7 +154,7 @@ pub(crate) async fn enforce_sessions(state: &Arc<AppState>, policy: &ManagedAcce
         |(community, key, control)| async move {
             let membership = state
                 .db
-                .get_relay_member_with_clock(*community, &hex::encode(key))
+                .get_relay_member_with_clock(Scope::Home(*community), &hex::encode(key))
                 .await;
             let admitted = match membership {
                 Ok(Some((record, now))) if policy.admits(&record, now) => true,
@@ -164,7 +164,7 @@ pub(crate) async fn enforce_sessions(state: &Arc<AppState>, policy: &ManagedAcce
                 {
                     Some(owner) => state
                         .db
-                        .get_relay_member_with_clock(*community, &hex::encode(owner))
+                        .get_relay_member_with_clock(Scope::Home(*community), &hex::encode(owner))
                         .await
                         .is_ok_and(|record| {
                             record.is_some_and(|(record, now)| policy.admits(&record, now))

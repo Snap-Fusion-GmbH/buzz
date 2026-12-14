@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use buzz_db::Scope;
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -103,7 +104,7 @@ async fn managed_channel_members_cannot_invite_or_reconfigure_source_access() {
     }
     assert!(!state
         .db
-        .get_members(tenant.community(), channel)
+        .get_members(Scope::Channel(tenant.community(), channel))
         .await
         .unwrap()
         .iter()
@@ -133,7 +134,7 @@ async fn expired_writer_membership_is_denied_without_deleting_the_roster_row() {
     let _ = state
         .db
         .add_relay_member(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &member.public_key().to_hex(),
             "member",
             Some(&controller.public_key().to_hex()),
@@ -142,14 +143,13 @@ async fn expired_writer_membership_is_denied_without_deleting_the_roster_row() {
         .await
         .unwrap();
     let member_bytes = member.public_key().to_bytes();
-    let decision =
-        || check_relay_membership(&state, tenant.community(), &member_bytes, None, None, None);
+    let decision = || check_relay_membership(&state, &tenant, &member_bytes, None, None, None);
     assert_eq!(decision().await.unwrap(), MembershipDecision::Member);
     let invitee = Keys::generate();
     let _ = state
         .db
         .add_relay_member(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &invitee.public_key().to_hex(),
             "member",
             Some("invite"),
@@ -160,7 +160,7 @@ async fn expired_writer_membership_is_denied_without_deleting_the_roster_row() {
     assert_eq!(
         check_relay_membership(
             &state,
-            tenant.community(),
+            &tenant,
             &invitee.public_key().to_bytes(),
             None,
             None,
@@ -182,7 +182,10 @@ async fn expired_writer_membership_is_denied_without_deleting_the_roster_row() {
     .unwrap();
     assert!(state
         .db
-        .is_relay_member_writer(tenant.community(), &member.public_key().to_hex())
+        .is_relay_member_writer(
+            Scope::Home(tenant.community()),
+            &member.public_key().to_hex()
+        )
         .await
         .unwrap());
     assert_eq!(decision().await.unwrap(), MembershipDecision::Denied);
@@ -198,7 +201,7 @@ async fn expired_leases_close_root_and_audio_sessions_when_controller_is_absent(
     let _ = state
         .db
         .add_relay_member(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &member.public_key().to_hex(),
             "member",
             Some(&controller.public_key().to_hex()),
@@ -278,7 +281,7 @@ async fn managed_agents_need_verified_ownership_and_a_current_same_community_own
     let _ = state
         .db
         .add_relay_member(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &owner.public_key().to_hex(),
             "member",
             Some(&controller.public_key().to_hex()),
@@ -295,23 +298,16 @@ async fn managed_agents_need_verified_ownership_and_a_current_same_community_own
         (Some(forged_tag.as_str()), Some(timestamp)),
     ] {
         assert_eq!(
-            check_relay_membership(
-                &state,
-                tenant.community(),
-                &agent_bytes,
-                candidate,
-                signed_time,
-                None,
-            )
-            .await
-            .unwrap(),
+            check_relay_membership(&state, &tenant, &agent_bytes, candidate, signed_time, None,)
+                .await
+                .unwrap(),
             MembershipDecision::Denied,
         );
     }
     assert_eq!(
         check_relay_membership(
             &state,
-            tenant.community(),
+            &tenant,
             &agent_bytes,
             Some(&tag),
             Some(timestamp),
@@ -324,13 +320,16 @@ async fn managed_agents_need_verified_ownership_and_a_current_same_community_own
     assert!(!state.config.allow_nip_oa_auth);
     assert!(!state
         .db
-        .is_relay_member_writer(tenant.community(), &agent.public_key().to_hex())
+        .is_relay_member_writer(
+            Scope::Home(tenant.community()),
+            &agent.public_key().to_hex()
+        )
         .await
         .unwrap());
     assert_eq!(
         check_relay_membership(
             &state,
-            other.community(),
+            &other,
             &agent_bytes,
             Some(&tag),
             Some(timestamp),
@@ -347,7 +346,7 @@ async fn managed_agents_need_verified_ownership_and_a_current_same_community_own
     assert_eq!(
         check_relay_membership(
             &state,
-            tenant.community(),
+            &tenant,
             &successor.public_key().to_bytes(),
             Some(&chained_tag),
             Some(timestamp),
@@ -380,7 +379,7 @@ async fn managed_agents_need_verified_ownership_and_a_current_same_community_own
         assert_eq!(
             check_relay_membership(
                 &state,
-                tenant.community(),
+                &tenant,
                 &agent_bytes,
                 Some(&tag),
                 Some(timestamp),
@@ -395,7 +394,7 @@ async fn managed_agents_need_verified_ownership_and_a_current_same_community_own
     let _ = state
         .db
         .add_relay_member(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &controller.public_key().to_hex(),
             "owner",
             None,
@@ -408,7 +407,7 @@ async fn managed_agents_need_verified_ownership_and_a_current_same_community_own
     assert_eq!(
         check_relay_membership(
             &state,
-            tenant.community(),
+            &tenant,
             &agent_bytes,
             Some(&controller_tag),
             Some(timestamp),
@@ -424,7 +423,7 @@ async fn managed_agents_need_verified_ownership_and_a_current_same_community_own
     let _ = disabled
         .db
         .add_relay_member(
-            disabled_tenant.community(),
+            Scope::Home(disabled_tenant.community()),
             &owner.public_key().to_hex(),
             "member",
             Some(&controller.public_key().to_hex()),
@@ -435,7 +434,7 @@ async fn managed_agents_need_verified_ownership_and_a_current_same_community_own
     assert_eq!(
         check_relay_membership(
             &disabled,
-            disabled_tenant.community(),
+            &disabled_tenant,
             &agent_bytes,
             Some(&tag),
             Some(timestamp),
@@ -461,7 +460,7 @@ async fn managed_agent_cannot_switch_its_recorded_owner_to_bypass_expiry() {
         let _ = state
             .db
             .add_relay_member(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &human.public_key().to_hex(),
                 "member",
                 Some(&controller.public_key().to_hex()),
@@ -494,7 +493,7 @@ async fn managed_agent_cannot_switch_its_recorded_owner_to_bypass_expiry() {
     assert_eq!(
         check_relay_membership(
             &state,
-            tenant.community(),
+            &tenant,
             agent.public_key().as_bytes(),
             Some(&replacement_tag),
             Some(timestamp),
@@ -518,7 +517,7 @@ async fn managed_agent_root_and_audio_sessions_follow_owner_renewal_expiry_and_r
     let _ = state
         .db
         .add_relay_member(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &owner.public_key().to_hex(),
             "member",
             Some(&controller.public_key().to_hex()),
@@ -530,7 +529,7 @@ async fn managed_agent_root_and_audio_sessions_follow_owner_renewal_expiry_and_r
         let _ = state
             .db
             .update_relay_member_role(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &owner.public_key().to_hex(),
                 "member",
                 &state.relay_keypair,
@@ -577,7 +576,7 @@ async fn managed_agent_root_and_audio_sessions_follow_owner_renewal_expiry_and_r
             let _ = state
                 .db
                 .remove_relay_member(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &owner.public_key().to_hex(),
                     &state.relay_keypair,
                 )
@@ -596,7 +595,7 @@ async fn managed_agent_root_and_audio_sessions_follow_owner_renewal_expiry_and_r
             let _ = state
                 .db
                 .update_relay_member_role(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &owner.public_key().to_hex(),
                     "member",
                     &state.relay_keypair,
@@ -643,7 +642,7 @@ async fn stored_owner_metadata_cannot_renew_a_session_without_a_delegation_crede
         let _ = state
             .db
             .add_relay_member(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &key.public_key().to_hex(),
                 "member",
                 Some(&controller.public_key().to_hex()),

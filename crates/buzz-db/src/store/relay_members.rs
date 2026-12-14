@@ -6,6 +6,7 @@
 //! community B (NIP-43 admission confinement). `pubkey` values are 64-char
 //! lowercase hex strings.
 
+use crate::Scope;
 use buzz_core::StoredEvent;
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
@@ -51,6 +52,30 @@ pub(crate) async fn is_relay_member_on(
         .fetch_optional(conn)
         .await?;
     Ok(row.is_some())
+}
+
+/// `pubkey`'s role in `community`, read `FOR SHARE` on `conn` so a
+/// concurrent demotion, removal or ownership transfer either lands first or
+/// waits for the caller's commit. Callers take their community and admission
+/// locks first; this takes no other lock.
+pub(crate) async fn lock_member_role(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    pubkey: &str,
+) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT role FROM relay_members \
+         WHERE community_id = $1 AND pubkey = $2 FOR SHARE",
+    )
+    .bind(community.as_uuid())
+    .bind(pubkey)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Whether a role from [`lock_member_role`] is owner or admin.
+pub(crate) fn is_admin(role: Option<String>) -> bool {
+    matches!(role.as_deref(), Some("owner" | "admin"))
 }
 
 /// Returns `true` if any member of `community` holds the `admin` or `owner`
@@ -175,6 +200,42 @@ async fn list_relay_members_with_operation(
         .map_err(crate::error::DbError::from)
 }
 
+/// Returns up to `limit` members of `community` whose pubkey sorts after
+/// `after`, ordered by pubkey: a keyset page that stays stable while members
+/// join and leave.
+pub async fn list_relay_members_page(
+    pool: &PgPool,
+    community: CommunityId,
+    after: Option<&str>,
+    limit: i64,
+) -> Result<Vec<RelayMember>> {
+    let mut connection =
+        observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
+    let rows = sqlx::query(
+        "SELECT pubkey, role, added_by, created_at, updated_at \
+         FROM relay_members WHERE community_id = $1 AND ($2::text IS NULL OR pubkey > $2) \
+         ORDER BY pubkey LIMIT $3",
+    )
+    .bind(community.as_uuid())
+    .bind(after)
+    .bind(limit)
+    .fetch_all(&mut *connection)
+    .await?;
+
+    rows.into_iter()
+        .map(|r| -> std::result::Result<RelayMember, sqlx::Error> {
+            Ok(RelayMember {
+                pubkey: r.try_get("pubkey")?,
+                role: r.try_get("role")?,
+                added_by: r.try_get("added_by")?,
+                created_at: r.try_get("created_at")?,
+                updated_at: r.try_get("updated_at")?,
+            })
+        })
+        .collect::<std::result::Result<Vec<_>, sqlx::Error>>()
+        .map_err(crate::error::DbError::from)
+}
+
 /// Adds a new relay member to `community`.
 ///
 /// Returns `true` if the row was actually inserted, `false` if the pubkey
@@ -225,7 +286,7 @@ async fn add_relay_member_with_pending(
 /// Commit a membership transaction, first writing the NIP-43 snapshot when
 /// it `changed` `relay_members`.
 pub(crate) async fn commit_membership_write<T>(
-    mut tx: crate::AdmittedTx,
+    mut tx: crate::CommunityTx,
     outcome: T,
     changed: bool,
     relay_keypair: &nostr::Keys,
@@ -302,6 +363,21 @@ pub enum RemoveResult {
     RoleMismatch,
 }
 
+/// Take the Git community fence before invite admission, as Git decisions do.
+async fn begin_member_removal(pool: &PgPool, community: CommunityId) -> Result<crate::CommunityTx> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community,
+        observability::WriterOperation::Authorization,
+    )
+    .await?;
+    // Fence the entire cascade: reciprocal owner links can make it lock
+    // member rows in the reverse order to a governance command.
+    crate::governance::fence_community_exclusive(&mut tx, community).await?;
+    crate::relay_invite::lock_admission(tx.conn(), community).await?;
+    Ok(tx)
+}
+
 /// Deletes a membership and its join-policy acceptances inside the caller's
 /// admitted transaction.
 ///
@@ -314,7 +390,7 @@ pub enum RemoveResult {
 /// non-owner member whose recorded owner is `pubkey` is locked and removed in
 /// the same transaction. The caller commits.
 async fn delete_member_with_acceptances(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     pubkey: &str,
     expected_role: Option<&str>,
 ) -> Result<bool> {
@@ -356,6 +432,7 @@ async fn delete_member_with_acceptances(
         .bind(&removed)
         .execute(tx.conn())
         .await?;
+    crate::relay_invite::revoke_former_admin_invites(tx.conn(), community, &removed).await?;
     Ok(true)
 }
 
@@ -369,12 +446,7 @@ pub async fn remove_relay_member(
     pubkey: &str,
     relay_keypair: &nostr::Keys,
 ) -> Result<MembershipWrite<RemoveResult>> {
-    let mut tx = crate::begin_community_write_transaction(
-        pool,
-        community,
-        observability::WriterOperation::Authorization,
-    )
-    .await?;
+    let mut tx = begin_member_removal(pool, community).await?;
     if delete_member_with_acceptances(&mut tx, pubkey, None).await? {
         return commit_membership_write(tx, RemoveResult::Removed, true, relay_keypair).await;
     }
@@ -414,12 +486,7 @@ pub async fn remove_relay_member_if_role(
     expected_role: &str,
     relay_keypair: &nostr::Keys,
 ) -> Result<MembershipWrite<RemoveResult>> {
-    let mut tx = crate::begin_community_write_transaction(
-        pool,
-        community,
-        observability::WriterOperation::Authorization,
-    )
-    .await?;
+    let mut tx = begin_member_removal(pool, community).await?;
     if delete_member_with_acceptances(&mut tx, pubkey, Some(expected_role)).await? {
         return commit_membership_write(tx, RemoveResult::Removed, true, relay_keypair).await;
     }
@@ -465,6 +532,7 @@ pub async fn update_relay_member_role(
         observability::WriterOperation::Authorization,
     )
     .await?;
+    crate::relay_invite::lock_admission(tx.conn(), community).await?;
     let result = sqlx::query(
         "UPDATE relay_members SET role = $1, updated_at = now() \
          WHERE community_id = $2 AND pubkey = $3 AND role <> 'owner'",
@@ -475,6 +543,14 @@ pub async fn update_relay_member_role(
     .execute(tx.conn())
     .await?;
     let updated = result.rows_affected() > 0;
+    if updated && !is_admin(Some(new_role.to_owned())) {
+        crate::relay_invite::revoke_former_admin_invites(
+            tx.conn(),
+            community,
+            &[pubkey.to_owned()],
+        )
+        .await?;
+    }
     commit_membership_write(tx, updated, updated, relay_keypair).await
 }
 
@@ -543,8 +619,10 @@ async fn lock_owner_mutation_admission(
     mode: OwnerMutationMode,
 ) -> Result<OwnerMutationAdmission> {
     crate::deletion::lock_community_deletion_shared(tx, community).await?;
-    // `FOR NO KEY UPDATE` still serializes with archive (`FOR NO KEY UPDATE`),
-    // unarchive and deletion admission (`FOR UPDATE`), but not with the
+    crate::relay_invite::lock_admission(tx, community).await?;
+    // `FOR NO KEY UPDATE` still serializes with archive and user-deletion
+    // owner removal (`FOR NO KEY UPDATE`), unarchive and deletion admission
+    // (`FOR UPDATE`), but not with the
     // `FOR KEY SHARE` that reference checks take. A membership
     // writer holding a member row or the list lock inserts its kind:13534
     // list into `events` last, so `FOR UPDATE` here would deadlock with it.
@@ -673,10 +751,10 @@ async fn bootstrap_owner_with_operation(
     .await?
     .rows_affected();
 
-    let tx = crate::AdmittedTx::admit(
+    let tx = crate::CommunityTx::admit(
         tx,
         &crate::deletion::DeletionStore::new(pool.clone()),
-        community,
+        crate::WriteScope::Home(community),
     )
     .await?;
     commit_membership_write(
@@ -806,6 +884,7 @@ pub(crate) async fn owner_quota_in_transaction(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     owner_pubkey: &str,
 ) -> Result<OwnerQuota> {
+    // scope-lint: fleet: counts every community one owner holds, for the owner quota
     let (active, lifetime): (i64, i64) = sqlx::query_as(
         r#"
         WITH owned AS (
@@ -972,20 +1051,21 @@ pub async fn transfer_ownership(
     .execute(&mut *tx)
     .await?;
 
-    // 6. Demote all other owners to member (not admin).
-    sqlx::query(
+    // 6. Demote all other owners to member (not admin), revoking their invites.
+    let demoted: Vec<String> = sqlx::query_scalar(
         "UPDATE relay_members SET role = 'member', updated_at = now() \
-         WHERE community_id = $1 AND role = 'owner' AND pubkey <> $2",
+         WHERE community_id = $1 AND role = 'owner' AND pubkey <> $2 RETURNING pubkey",
     )
     .bind(community.as_uuid())
     .bind(&pubkey)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    crate::relay_invite::revoke_former_admin_invites(&mut tx, community, &demoted).await?;
 
-    let tx = crate::AdmittedTx::admit(
+    let tx = crate::CommunityTx::admit(
         tx,
         &crate::deletion::DeletionStore::new(pool.clone()),
-        community,
+        crate::WriteScope::Home(community),
     )
     .await?;
     commit_membership_write(
@@ -1105,20 +1185,54 @@ impl<T> MembershipWrite<T> {
     }
 }
 
+/// Take the community's membership list locks, in order: the community-wide
+/// lock, then the per-key lock. One statement, so one observed acquisition.
+pub(crate) async fn lock_membership_list(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    signer_pubkey: &[u8],
+) -> sqlx::Result<()> {
+    let per_key = replaceable::event_replacement_lock_key(
+        community,
+        buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32,
+        signer_pubkey,
+        None,
+    );
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('nip43-roster:' || $1::text, 0)), \
+         pg_advisory_xact_lock($2)",
+    )
+    .bind(community.as_uuid())
+    .bind(per_key)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
 /// Write the relay-signed NIP-43 membership list (kind:13534) for the
 /// transaction's community, replacing the live one.
 ///
 /// Call it as the last statement before commit of any transaction that
 /// changes `relay_members`, so the list commits or rolls back with the change.
-/// The per-community list lock is the last explicit lock: every other lock a
-/// membership transaction takes comes first, so the final writer reads every
-/// committed change. `created_at` is at least one second
+/// The list locks are the last explicit locks: every other lock a membership
+/// transaction takes comes first, so the final writer reads every committed
+/// change. There are two. The community-wide lock comes first and does not
+/// depend on the signing key, so a writer holding a different key (an operator
+/// tool with a stale configured key, say) still waits for the serving relay's
+/// writer and then sees its committed list. The per-key lock follows. Older
+/// relays take only that one, so an older and a newer writer with the same key
+/// still exclude each other during a rolling deploy. Older relays do not take
+/// the community-wide lock, so the different-key protection holds only once
+/// every roster writer runs this version: until then, a writer with a stale
+/// key can still race an older relay's first list for a community. During a
+/// rollout or rollback, run user deletion cleanup only with the serving
+/// relay's key. `created_at` is at least one second
 /// past every earlier list's, so the id is new and a client replacing by
 /// timestamp never keeps an older list from the same second. A burst of
 /// changes runs the timestamp ahead of the clock by up to one second per
 /// change; it falls back to the clock once the burst ends.
 pub(crate) async fn write_nip43_membership_snapshot(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     relay_keypair: &nostr::Keys,
 ) -> Result<StoredEvent> {
     use nostr::{EventBuilder, Kind, Tag, Timestamp};
@@ -1126,18 +1240,10 @@ pub(crate) async fn write_nip43_membership_snapshot(
     let community_id = tx.community();
     let kind_i32 = buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32;
     let pubkey_bytes = relay_keypair.public_key().to_bytes();
-    let lock_key = replaceable::event_replacement_lock_key(
-        community_id,
-        kind_i32,
-        pubkey_bytes.as_slice(),
-        None,
-    );
     observability::observe_event_lock(
         observability::LockType::Membership,
         kind_i32,
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(lock_key)
-            .execute(tx.conn()),
+        lock_membership_list(tx.conn(), community_id, pubkey_bytes.as_slice()),
     )
     .await?;
 
@@ -1153,7 +1259,8 @@ pub(crate) async fn write_nip43_membership_snapshot(
     // live head it gives way to is always newer.
     let newest_created_at: Option<DateTime<Utc>> = sqlx::query_scalar(
         "SELECT max(created_at) FROM events \
-         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND channel_id IS NULL",
+         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
+         AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid)",
     )
     .bind(community_id.as_uuid())
     .bind(kind_i32)
@@ -1194,6 +1301,7 @@ pub(crate) async fn write_nip43_membership_snapshot(
     // unconditionally. A superseded list is deleted, not soft-deleted.
     let (_, supersede_sql) =
         replaceable::replacement_sql(false, replaceable::hard_deletes_superseded(kind_i32));
+    // scope-lint: manual: replacement_sql supersede: events and event_mentions pin community_id = $1
     sqlx::query(supersede_sql)
         .bind(community_id.as_uuid())
         .bind(kind_i32)
@@ -1289,12 +1397,15 @@ async fn pending_default_channel_join_on(
 
 impl Db {
     /// Read unfinished default-channel work and its original adding actor.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "pending_default_channel_join", system = "postgresql")]
     pub async fn pending_default_channel_join(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &str,
     ) -> Result<Option<PendingDefaultChannelJoin>> {
+        let community = scope.home_key()?;
         pending_default_channel_join(&self.pool, community, pubkey).await
     }
 
@@ -1303,12 +1414,15 @@ impl Db {
     /// defer the work to a later admission or carry an old token, and every
     /// write re-checks the token on the writer. Falls back to the writer as
     /// [`Db::is_relay_member`] does.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "pending_default_channel_join_routed", system = "postgresql")]
     pub async fn pending_default_channel_join_routed(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &str,
     ) -> Result<Option<PendingDefaultChannelJoin>> {
+        let community = scope.home_key()?;
         let path = "pending_default_channel_join";
         match self
             .route_read(
@@ -1329,7 +1443,7 @@ impl Db {
                         Err(e)
                     }
                     Err(e) => {
-                        tracing::warn!(path, "replica read failed; re-running on writer: {e}");
+                        tracing::warn!(path, error_kind = %e.kind(), "replica read failed; re-running on writer");
                         Self::record_route(path, "writer", "replica_error");
                         pending_default_channel_join(&self.pool, community, pubkey).await
                     }
@@ -1342,13 +1456,16 @@ impl Db {
     }
 
     /// Finish only the admission generation that was actually processed.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "finish_default_channel_join", system = "postgresql")]
     pub async fn finish_default_channel_join(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &str,
         pending: Uuid,
     ) -> Result<()> {
+        let community = scope.home_key()?;
         let mut tx = crate::begin_community_write_transaction(
             &self.pool,
             community,
@@ -1376,8 +1493,11 @@ impl Db {
     /// `B`; everything else fails closed to the writer, including a busy
     /// reader that history reads would be rejected for (see
     /// [`Db::route_read`]). Not precedent for routing other permission reads.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "is_relay_member", system = "postgresql")]
-    pub async fn is_relay_member(&self, community: CommunityId, pubkey: &str) -> Result<bool> {
+    pub async fn is_relay_member(&self, scope: Scope, pubkey: &str) -> Result<bool> {
+        let community = scope.home_key()?;
         let path = "relay_membership";
         match self
             .route_read(
@@ -1400,7 +1520,7 @@ impl Db {
                         Err(e)
                     }
                     Err(e) => {
-                        tracing::warn!(path, "replica read failed; re-running on writer: {e}");
+                        tracing::warn!(path, error_kind = %e.kind(), "replica read failed; re-running on writer");
                         Self::record_route(path, "writer", "replica_error");
                         is_relay_member(&self.pool, community, pubkey).await
                     }
@@ -1410,41 +1530,90 @@ impl Db {
         }
     }
 
+    /// The subset of `pubkeys` (hex) with a roster row in `community`, read
+    /// from the writer in one query.
+    ///
+    /// Scope: [`Scope::Home`].
+    #[datastore_span(name = "relay_members_among_writer", system = "postgresql")]
+    pub async fn relay_members_among_writer(
+        &self,
+        scope: Scope,
+        pubkeys: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        let community = scope.home_key()?;
+        let mut conn = observability::acquire_writer(
+            &self.pool,
+            observability::WriterOperation::Authorization,
+        )
+        .await?;
+        Ok(sqlx::query_scalar(
+            "SELECT pubkey FROM relay_members WHERE community_id = $1 AND pubkey = ANY($2)",
+        )
+        .bind(community.as_uuid())
+        .bind(pubkeys)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect())
+    }
+
     /// Writer-authoritative [`Db::is_relay_member`]: never replica-routed.
     /// For admission fences that run after a removal's disconnect may already
     /// have passed, where a stale replica answer would grant lasting access.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "is_relay_member_writer", system = "postgresql")]
-    pub async fn is_relay_member_writer(
-        &self,
-        community: CommunityId,
-        pubkey: &str,
-    ) -> Result<bool> {
+    pub async fn is_relay_member_writer(&self, scope: Scope, pubkey: &str) -> Result<bool> {
+        let community = scope.home_key()?;
         is_relay_member(&self.pool, community, pubkey).await
     }
 
     /// Returns the relay member record for `pubkey` in `community`, or `None` if not found.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_relay_member", system = "postgresql")]
     pub async fn get_relay_member(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &str,
     ) -> Result<Option<RelayMember>> {
+        let community = scope.home_key()?;
         get_relay_member(&self.pool, community, pubkey).await
     }
 
     /// Writer-authoritative membership and writer clock for managed leases.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_relay_member_with_clock", system = "postgresql")]
     pub async fn get_relay_member_with_clock(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &str,
     ) -> Result<Option<(RelayMember, DateTime<Utc>)>> {
+        let community = scope.home_key()?;
         get_relay_member_with_clock(&self.pool, community, pubkey).await
     }
 
+    /// Returns a keyset page of the community's members ordered by pubkey.
+    ///
+    /// Scope: [`Scope::Home`].
+    #[datastore_span(name = "list_relay_members_page", system = "postgresql")]
+    pub async fn list_relay_members_page(
+        &self,
+        scope: Scope,
+        after: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<RelayMember>> {
+        let community = scope.home_key()?;
+        list_relay_members_page(&self.pool, community, after, limit).await
+    }
+
     /// Returns all relay members of `community` ordered by `created_at` ascending.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "list_relay_members", system = "postgresql")]
-    pub async fn list_relay_members(&self, community: CommunityId) -> Result<Vec<RelayMember>> {
+    pub async fn list_relay_members(&self, scope: Scope) -> Result<Vec<RelayMember>> {
+        let community = scope.home_key()?;
         list_relay_members(&self.pool, community).await
     }
 
@@ -1452,29 +1621,35 @@ impl Db {
     ///
     /// Returns `true` if the row was actually inserted, `false` if the pubkey
     /// already existed in `community` (idempotent — `ON CONFLICT DO NOTHING`).
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "add_relay_member", system = "postgresql")]
     pub async fn add_relay_member(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &str,
         role: &str,
         added_by: Option<&str>,
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<bool>> {
+        let community = scope.home_key()?;
         add_relay_member(&self.pool, community, pubkey, role, added_by, relay_keypair).await
     }
 
     /// Adds a roster member and records default-channel work atomically.
     /// Unlike the roster-only `add_relay_member`, this opts into auto-join.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "add_relay_member_with_default_channels", system = "postgresql")]
     pub async fn add_relay_member_with_default_channels(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &str,
         role: &str,
         added_by: &str,
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<bool>> {
+        let community = scope.home_key()?;
         add_relay_member_with_pending(
             &self.pool,
             community,
@@ -1489,15 +1664,18 @@ impl Db {
 
     /// Claims relay membership via an invite and atomically persists the
     /// accepted policy version when a policy is configured.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "claim_relay_membership", system = "postgresql")]
     pub async fn claim_relay_membership(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &str,
         role: &str,
         policy_version: Option<&str>,
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<bool>> {
+        let community = scope.home_key()?;
         claim_relay_membership(
             &self.pool,
             community,
@@ -1510,16 +1688,21 @@ impl Db {
     }
 
     /// Claim legacy membership and verified ownership in one admission transaction.
+    ///
+    /// Scope: [`Scope::Home`]. A cross-scope write when it links an owner: it queues
+    /// every searchable event the agent has authored, in any channel, for
+    /// reindex.
     #[datastore_span(name = "claim_relay_membership_with_owner", system = "postgresql")]
     pub async fn claim_relay_membership_with_owner(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &str,
         role: &str,
         policy_version: Option<&str>,
         verified_owner: Option<&str>,
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<super::relay_invite::MembershipClaimResult>> {
+        let community = scope.home_key()?;
         super::relay_invite::claim_relay_membership_with_owner(
             &self.pool,
             community,
@@ -1533,24 +1716,30 @@ impl Db {
     }
 
     /// Returns whether a member has persisted acceptance evidence for a policy version.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "has_join_policy_acceptance", system = "postgresql")]
     pub async fn has_join_policy_acceptance(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &str,
         policy_version: &str,
     ) -> Result<bool> {
+        let community = scope.home_key()?;
         has_join_policy_acceptance(&self.pool, community, pubkey, policy_version).await
     }
 
     /// Removes a relay member from `community` atomically, refusing to delete the owner.
+    ///
+    /// Scope: [`Scope::Home`]. It also removes the member's agent members.
     #[datastore_span(name = "remove_relay_member", system = "postgresql")]
     pub async fn remove_relay_member(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &str,
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<RemoveResult>> {
+        let community = scope.home_key()?;
         remove_relay_member(&self.pool, community, pubkey, relay_keypair).await
     }
 
@@ -1558,49 +1747,61 @@ impl Db {
     ///
     /// Atomic conditional delete — eliminates the TOCTOU race between a
     /// prior role read and the delete. See [`remove_relay_member_if_role`].
+    ///
+    /// Scope: [`Scope::Home`]. It also removes the member's agent members.
     #[datastore_span(name = "remove_relay_member_if_role", system = "postgresql")]
     pub async fn remove_relay_member_if_role(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &str,
         expected_role: &str,
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<RemoveResult>> {
+        let community = scope.home_key()?;
         remove_relay_member_if_role(&self.pool, community, pubkey, expected_role, relay_keypair)
             .await
     }
 
     /// Updates the role of an existing relay member in `community`. Returns `true` if updated.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "update_relay_member_role", system = "postgresql")]
     pub async fn update_relay_member_role(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &str,
         new_role: &str,
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<bool>> {
+        let community = scope.home_key()?;
         update_relay_member_role(&self.pool, community, pubkey, new_role, relay_keypair).await
     }
 
     /// Ensures the owner pubkey exists with role `"owner"` in `community`. Called at startup.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "bootstrap_owner", system = "postgresql")]
     pub async fn bootstrap_owner(
         &self,
-        community: CommunityId,
+        scope: Scope,
         owner_pubkey: &str,
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<()>> {
+        let community = scope.home_key()?;
         bootstrap_owner(&self.pool, community, owner_pubkey, relay_keypair).await
     }
 
     /// Ensure an owner during operator-driven community provisioning.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "provision_owner", system = "postgresql")]
     pub async fn provision_owner(
         &self,
-        community: CommunityId,
+        scope: Scope,
         owner_pubkey: &str,
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<ProvisionOwnerResult>> {
+        let community = scope.home_key()?;
         bootstrap_owner_with_operation(
             &self.pool,
             community,
@@ -1613,8 +1814,11 @@ impl Db {
 
     /// Returns `true` if any member of `community` holds the `admin` or
     /// `owner` role.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "has_admin_or_owner", system = "postgresql")]
-    pub async fn has_admin_or_owner(&self, community: CommunityId) -> Result<bool> {
+    pub async fn has_admin_or_owner(&self, scope: Scope) -> Result<bool> {
+        let community = scope.home_key()?;
         has_admin_or_owner(&self.pool, community).await
     }
 
@@ -1622,14 +1826,17 @@ impl Db {
     /// demoting the previous owner(s) to `member`. Verifies
     /// `expected_owner_pubkey` matches the current owner inside the same
     /// transaction to prevent stale-owner races.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "transfer_ownership", system = "postgresql")]
     pub async fn transfer_ownership(
         &self,
-        community: CommunityId,
+        scope: Scope,
         new_owner_pubkey: &str,
         expected_owner_pubkey: &str,
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<TransferResult>> {
+        let community = scope.home_key()?;
         transfer_ownership(
             &self.pool,
             community,
@@ -1644,23 +1851,29 @@ impl Db {
     ///
     /// Idempotent — uses `ON CONFLICT DO NOTHING`. Returns the number of rows
     /// inserted, or 0 if the `pubkey_allowlist` table doesn't exist.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "backfill_from_allowlist", system = "postgresql")]
     pub async fn backfill_from_allowlist(
         &self,
-        community: CommunityId,
+        scope: Scope,
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<u64>> {
+        let community = scope.home_key()?;
         backfill_from_allowlist(&self.pool, community, relay_keypair).await
     }
 
     /// Rewrite `community`'s kind:13534 list from `relay_members`. See
     /// [`rewrite_nip43_membership_list`].
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "rewrite_nip43_membership_list", system = "postgresql")]
     pub async fn rewrite_nip43_membership_list(
         &self,
-        community: CommunityId,
+        scope: Scope,
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<()>> {
+        let community = scope.home_key()?;
         rewrite_nip43_membership_list(&self.pool, community, relay_keypair).await
     }
 }
@@ -1678,7 +1891,7 @@ pub(crate) async fn assert_membership_list_matches(
     let live: Vec<(Vec<u8>, serde_json::Value)> = sqlx::query_as(
         "SELECT id, tags FROM events \
          WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
-         AND channel_id IS NULL AND deleted_at IS NULL",
+         AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) AND deleted_at IS NULL",
     )
     .bind(community.as_uuid())
     .bind(buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32)
@@ -2479,7 +2692,7 @@ mod postgres_tests {
         let db = Db::from_pool(pool.clone());
 
         assert_eq!(
-            db.provision_owner(community, &owner, &nostr::Keys::generate())
+            db.provision_owner(Scope::Home(community), &owner, &nostr::Keys::generate())
                 .await
                 .map(|write| write.outcome)
                 .expect("provision initial owner"),
@@ -2761,7 +2974,7 @@ mod postgres_tests {
     ) -> Option<Vec<u8>> {
         sqlx::query_scalar(
             "SELECT id FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
-             AND channel_id IS NULL AND deleted_at IS NULL",
+             AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) AND deleted_at IS NULL",
         )
         .bind(community.as_uuid())
         .bind(buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32)
@@ -2876,7 +3089,7 @@ mod postgres_tests {
 
         let provisioned = make_test_community(&pool).await;
         let write = db
-            .provision_owner(provisioned, &owner, &keys)
+            .provision_owner(Scope::Home(provisioned), &owner, &keys)
             .await
             .expect("provision owner");
         assert_eq!(write.outcome, ProvisionOwnerResult::Applied);
@@ -2923,7 +3136,7 @@ mod postgres_tests {
         .await
         .expect("edit role by hand");
         let write = db
-            .rewrite_nip43_membership_list(community, &keys)
+            .rewrite_nip43_membership_list(Scope::Home(community), &keys)
             .await
             .expect("repair stale list");
         assert_membership_list_matches(&pool, community, &keys, write.snapshot.as_ref()).await;
@@ -2940,7 +3153,7 @@ mod postgres_tests {
         .expect("retire the live list");
         assert!(live_list_id(&pool, community, &keys).await.is_none());
         let write = db
-            .rewrite_nip43_membership_list(community, &keys)
+            .rewrite_nip43_membership_list(Scope::Home(community), &keys)
             .await
             .expect("repair missing list");
         assert_membership_list_matches(&pool, community, &keys, write.snapshot.as_ref()).await;
@@ -2963,18 +3176,21 @@ mod postgres_tests {
 
         // Hold the community's list lock, so the join blocks on its final
         // statement, then cancel that statement to fail the list write.
-        let lock_key = replaceable::event_replacement_lock_key(
-            community,
-            buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32,
-            keys.public_key().to_bytes().as_slice(),
-            None,
-        );
         let mut holder = pool.begin().await.expect("begin lock holder");
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(lock_key)
-            .execute(&mut *holder)
-            .await
-            .expect("hold list lock");
+        lock_membership_list(
+            &mut holder,
+            community,
+            keys.public_key().to_bytes().as_slice(),
+        )
+        .await
+        .expect("hold list lock");
+        // The join waits on the community-wide lock, the first of the two.
+        let lock_key: i64 =
+            sqlx::query_scalar("SELECT hashtextextended('nip43-roster:' || $1::text, 0)")
+                .bind(community.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("list lock key");
 
         let join = tokio::spawn({
             let pool = pool.clone();
@@ -3115,17 +3331,13 @@ mod postgres_tests {
             .fetch_one(repair.conn())
             .await
             .expect("repair pid");
-        let lock_key = replaceable::event_replacement_lock_key(
+        lock_membership_list(
+            repair.conn(),
             community,
-            buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32,
             keys.public_key().to_bytes().as_slice(),
-            None,
-        );
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(lock_key)
-            .execute(repair.conn())
-            .await
-            .expect("hold list lock");
+        )
+        .await
+        .expect("hold list lock");
 
         // The transfer locks the community row, then waits on the list lock.
         let transfer = spawn_transfer(&pool, community, &new_owner, &owner, &keys);
@@ -3314,9 +3526,15 @@ mod postgres_tests {
         let _ = claim_relay_membership(&pool, community, &member, "member", Some(&first), &keys)
             .await
             .expect("add member");
-        let invite = crate::relay_invite::mint_relay_invite(&pool, community, &owner, 3600, None)
-            .await
-            .expect("mint invite");
+        let invite = crate::test_support::mint_issued_invite(
+            &pool,
+            community,
+            &owner,
+            crate::relay_invite::InviteExpiry::After(3600),
+            None,
+        )
+        .await
+        .expect("mint invite");
         let hash = buzz_core::invite::hash_v2_code(&invite.code);
 
         let mut removal = crate::begin_community_write_transaction(
@@ -3385,9 +3603,15 @@ mod postgres_tests {
         let (community, owner) = owned_community(&pool).await;
         let member = test_pubkey();
         let keys = nostr::Keys::generate();
-        let invite = crate::relay_invite::mint_relay_invite(&pool, community, &owner, 3600, None)
-            .await
-            .expect("mint invite");
+        let invite = crate::test_support::mint_issued_invite(
+            &pool,
+            community,
+            &owner,
+            crate::relay_invite::InviteExpiry::After(3600),
+            None,
+        )
+        .await
+        .expect("mint invite");
         let hash = buzz_core::invite::hash_v2_code(&invite.code);
         let uses = |pool: PgPool| async move {
             sqlx::query_scalar::<_, i32>(

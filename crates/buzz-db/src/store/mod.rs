@@ -1,5 +1,7 @@
 //! Domain-owned persistence implementations.
 
+/// The activity list: conversations, threads and mentions for one person.
+pub mod activity;
 /// Explicit deployment-global admin report reads.
 pub mod admin_moderation;
 /// Community-scoped authentication allowlist persistence.
@@ -8,6 +10,10 @@ pub mod allowlist;
 pub mod api_token;
 /// Relay-scoped archived identity persistence (NIP-IA).
 pub mod archived_identities;
+/// Per-community hash-chain audit log storage.
+pub mod audit_log;
+/// Durable data backfills: lifecycle, claims, fenced batches and validation.
+pub mod backfill;
 /// Channel lifecycle and metadata persistence.
 pub mod channel;
 /// Channel membership and roster persistence.
@@ -29,8 +35,12 @@ mod event_deletion;
 /// App-owned push enqueue and channel TTL refresh for inserted events.
 pub(crate) mod event_follow_up;
 mod event_hydration;
+/// Read-time repository access for NIP-34 metadata.
+pub mod git_visibility;
 /// Per-community NIP-FI issuer bindings.
 pub mod nip_fi_binding;
+/// Operator-global NIP-FI command replay seen-set and durable disconnect store.
+pub mod nip_fi_disconnect;
 /// Recent-first passes for newest-first `events` page reads.
 pub(crate) mod recent_pass;
 /// In-transaction parent checks for channel, user and relay-member references.
@@ -46,18 +56,30 @@ mod event_follow_up_postgres_tests;
 #[cfg(test)]
 mod event_floor_postgres_tests;
 
+#[cfg(test)]
+mod home_channel_postgres_tests;
+
 /// Home feed queries.
 pub mod feed;
+/// The governed Git land transaction.
+pub mod git_land;
 /// Git repository name registry (NIP-34 kind:30617).
 pub mod git_repo;
+/// Channels missing their relay-signed discovery events (kinds 39000–39002).
+pub mod group_discovery;
 /// Deployment-wide leader election over session advisory locks.
 pub mod leader_lock;
+pub mod media_backfill;
 /// Compact viewer membership projections.
 pub mod membership_snapshot;
 /// Community moderation: reports, bans/timeouts, audit actions.
 pub mod moderation;
 /// Deployment-global operator-listener mention registrations and delivery queues.
 pub mod operator_listener;
+/// The generic transactional outbox.
+pub mod outbox;
+#[cfg(test)]
+mod outbox_postgres_tests;
 /// Monthly table partition management.
 pub mod partition;
 /// Private signer-owned accessory read progress.
@@ -84,8 +106,14 @@ pub mod relay_operators;
 pub mod reminder;
 /// Replaceable-event persistence and coordinate locking.
 pub mod replaceable;
+/// NIP-SL schedule state and its conditional transitions.
+pub mod scheduled_send;
+/// Postgres full-text message and profile search.
+pub mod search;
 /// Queuing events stored before the search index existed.
 pub mod search_backfill;
+/// The deployment's search index generations: which index searches read.
+pub mod search_index;
 /// The durable queue between event admission and the search index.
 pub mod search_outbox;
 #[cfg(test)]
@@ -119,6 +147,12 @@ mod legacy_channel_types_postgres_tests;
 mod unlisted_channels_postgres_tests;
 
 #[cfg(test)]
+mod admin_adds_postgres_tests;
+
+#[cfg(test)]
+mod named_only_channels_postgres_tests;
+
+#[cfg(test)]
 mod channel_name_postgres_tests;
 
 #[cfg(test)]
@@ -137,3 +171,18 @@ pub mod media;
 mod media_postgres_tests;
 #[cfg(test)]
 mod message_edit_state_postgres_tests;
+
+/// Transaction-bound audit-chain persistence.
+pub mod audit;
+
+/// Accepted Git governance documents.
+pub mod governance;
+
+/// Git approval and check evidence.
+pub mod git_evidence;
+
+/// Git grants an owner issues its agents, held by the community.
+pub mod git_grants;
+
+/// Authorized Git decision receipt pages.
+pub mod git_receipts;

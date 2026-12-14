@@ -38,13 +38,16 @@ async fn create_only_parameterized_replacement_preserves_the_head_and_allows_exa
         ),
         (initial, ParameterizedReplaceStatus::Duplicate),
     ] {
-        let mut transaction = db.begin_event_write_transaction(community).await.unwrap();
+        let mut transaction = db
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
+            .await
+            .unwrap();
         let result = db
             .replace_parameterized_event_in_transaction(
+                crate::Scope::Home(community),
                 &mut transaction,
                 &candidate,
                 &identifier,
-                None,
                 ParameterizedReplacePrecondition::ExpectNoHead,
             )
             .await

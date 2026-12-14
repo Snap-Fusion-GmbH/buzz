@@ -1,5 +1,5 @@
 use super::*;
-use crate::DbConfig;
+use crate::{DbConfig, Scope};
 
 const ALLOW: AgentAddPolicy<'static> = &|_: &str, _: &[u8]| Ok(());
 
@@ -17,12 +17,23 @@ async fn fixture() -> (Db, CommunityId, [Vec<u8>; 2]) {
         .execute(&db.pool)
         .await
         .expect("create community");
-    (db, CommunityId::from_uuid(id), [vec![1; 32], vec![2; 32]])
+    (db, CommunityId::from_uuid(id), [key(), key()])
+}
+
+fn key() -> Vec<u8> {
+    nostr::Keys::generate().public_key().to_bytes().to_vec()
+}
+
+fn user(community: CommunityId, key: &[u8]) -> Scope {
+    Scope::User(
+        community,
+        nostr::PublicKey::from_slice(key).expect("test key"),
+    )
 }
 
 async fn deleted_dm(db: &Db, community: CommunityId, keys: &[Vec<u8>; 2]) -> Uuid {
     let (channel, created) = db
-        .open_dm(community, &[&keys[1]], &keys[0], false, ALLOW)
+        .open_dm(Scope::Home(community), &[&keys[1]], &keys[0], false, ALLOW)
         .await
         .expect("open original DM");
     assert!(created);
@@ -33,7 +44,7 @@ async fn deleted_dm(db: &Db, community: CommunityId, keys: &[Vec<u8>; 2]) -> Uui
         .await
         .expect("set original content");
     assert!(db
-        .soft_delete_channel(community, channel.id)
+        .soft_delete_channel(Scope::Channel(community, channel.id))
         .await
         .expect("soft-delete original DM"));
     channel.id
@@ -41,7 +52,7 @@ async fn deleted_dm(db: &Db, community: CommunityId, keys: &[Vec<u8>; 2]) -> Uui
 
 async fn assert_reopen(db: &Db, community: CommunityId, keys: &[Vec<u8>; 2], old_id: Uuid) {
     let (replacement, created) = db
-        .open_dm(community, &[&keys[1]], &keys[0], false, ALLOW)
+        .open_dm(Scope::Home(community), &[&keys[1]], &keys[0], false, ALLOW)
         .await
         .expect("deleted DM must not block reopening");
     assert!(created);
@@ -58,7 +69,7 @@ async fn assert_reopen(db: &Db, community: CommunityId, keys: &[Vec<u8>; 2], old
 
     for key in keys {
         let dms = db
-            .list_dms_for_user(community, key, 20, None)
+            .list_dms_for_user(user(community, key), 20, None)
             .await
             .expect("list participant DMs");
         assert_eq!(dms.len(), 1);
@@ -66,17 +77,17 @@ async fn assert_reopen(db: &Db, community: CommunityId, keys: &[Vec<u8>; 2], old
         assert_eq!(dms[0].participants.len(), 2);
     }
 
-    db.hide_dm(community, replacement.id, &keys[1])
+    db.hide_dm(Scope::Channel(community, replacement.id), &keys[1])
         .await
         .expect("hide replacement for other participant");
     let (same, created) = db
-        .open_dm(community, &[&keys[0]], &keys[1], false, ALLOW)
+        .open_dm(Scope::Home(community), &[&keys[0]], &keys[1], false, ALLOW)
         .await
         .expect("reopen existing DM from other participant");
     assert!(!created);
     assert_eq!(same.id, replacement.id);
     assert!(db
-        .list_hidden_dms(community, &keys[1])
+        .list_hidden_dms(user(community, &keys[1]))
         .await
         .expect("list hidden DMs")
         .is_empty());
@@ -107,7 +118,7 @@ async fn assert_reopen(db: &Db, community: CommunityId, keys: &[Vec<u8>; 2], old
         .expect("create other community");
     let (other, created) = db
         .open_dm(
-            CommunityId::from_uuid(other_id),
+            Scope::Home(CommunityId::from_uuid(other_id)),
             &[&keys[1]],
             &keys[0],
             false,

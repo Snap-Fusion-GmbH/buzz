@@ -28,16 +28,16 @@ pub(super) async fn persist_meeting(
     };
     let mut transaction = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await
         .map_err(|error| IngestError::Internal(format!("error: meeting transaction: {error}")))?;
     let result = state
         .db
         .replace_parameterized_event_in_transaction(
+            buzz_db::Scope::channel_or_home(tenant.community(), channel_id),
             &mut transaction,
             event,
             &meeting_identifier(meeting.channel_id, meeting.meeting_id),
-            channel_id,
             precondition,
         )
         .await
