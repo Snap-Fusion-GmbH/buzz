@@ -428,6 +428,11 @@ pub struct CliArgs {
     #[arg(long, env = "BUZZ_ACP_NO_MEMORY", conflicts_with = "memory")]
     pub no_memory: bool,
 
+    /// Skip owner-encrypted NIP-AM usage reports for directly enrolled agents
+    /// without a relay-registered owner. This does not change owner controls.
+    #[arg(long, env = "BUZZ_ACP_NO_TURN_METRICS")]
+    pub no_turn_metrics: bool,
+
     /// Disable the `<base>` platform-context section prepended to every prompt.
     /// When set, agents receive only the persona `<agent-instructions>` prompt with no Buzz orientation.
     #[arg(long, env = "BUZZ_ACP_NO_BASE_PROMPT")]
@@ -587,6 +592,8 @@ pub struct Config {
     /// `<core-memory>` section. On by default; disabled via the
     /// `--no-memory` / `BUZZ_ACP_NO_MEMORY` opt-out.
     pub memory_enabled: bool,
+    /// Publish encrypted kind 44200 events when usage and an owner are available.
+    pub turn_metrics_enabled: bool,
     /// Desired LLM model ID. Applied after every `session_new_full()`.
     pub model: Option<String>,
     /// Persisted effort level value (e.g. "high", "medium", "low"). Held as a
@@ -1223,6 +1230,7 @@ impl Config {
             presence_enabled: !args.no_presence,
             typing_enabled: !args.no_typing,
             memory_enabled: args.memory && !args.no_memory,
+            turn_metrics_enabled: !args.no_turn_metrics,
             model,
             effort_level: args.effort_level,
             session_title: args
@@ -1606,6 +1614,7 @@ mod tests {
             presence_enabled: true,
             typing_enabled: true,
             memory_enabled: true,
+            turn_metrics_enabled: true,
             model: None,
             effort_level: None,
             session_title: None,
@@ -2414,6 +2423,22 @@ channels = "ALL"
             s.contains("heartbeat=30s"),
             "summary should include heartbeat=30s, got: {s}"
         );
+    }
+
+    #[test]
+    fn turn_metrics_opt_out_keeps_owner_and_memory() {
+        let key = nostr::Keys::generate().secret_key().to_secret_hex();
+        let owner = nostr::Keys::generate().public_key().to_hex();
+        let args = ["buzz-acp", "--private-key", &key, "--agent-owner", &owner];
+        let default = Config::from_args(CliArgs::parse_from(args)).unwrap();
+        assert!(default.turn_metrics_enabled);
+        let disabled = Config::from_args(CliArgs::parse_from(
+            args.into_iter().chain(["--no-turn-metrics"]),
+        ))
+        .unwrap();
+        assert!(!disabled.turn_metrics_enabled);
+        assert_eq!(disabled.agent_owner, Some(owner));
+        assert!(disabled.memory_enabled);
     }
 
     #[test]

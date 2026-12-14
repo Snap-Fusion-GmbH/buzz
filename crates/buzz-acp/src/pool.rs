@@ -930,6 +930,8 @@ pub struct PromptContext {
     /// `<core-memory>` section. On by default; disabled via
     /// `--no-memory` / `BUZZ_ACP_NO_MEMORY`.
     pub memory_enabled: bool,
+    /// Publish encrypted kind 44200 events when usage and an owner are available.
+    pub turn_metrics_enabled: bool,
     /// Harness identity string for NIP-AM `harness` field. Derived from the
     /// configured `agent_command` at startup (e.g. `"goose"`, `"buzz-agent"`).
     pub harness_name: String,
@@ -5365,6 +5367,9 @@ async fn publish_agent_turn_metric(
     use buzz_core::agent_turn_metric::AgentTurnMetricPayload;
     use nostr::{EventBuilder, Kind, Tag};
 
+    if !ctx.turn_metrics_enabled {
+        return;
+    }
     let (usage, owner_pk) = match (usage, ctx.agent_owner_pubkey.as_ref()) {
         (Some(u), Some(pk)) => (u, pk),
         _ => return,
@@ -10106,14 +10111,24 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
         .await;
     }
 
-    /// `publish_agent_turn_metric` encrypts the payload when owner is present
-    /// (the HTTP submit will fail in tests, but we verify no panic and the
-    /// encrypt/sign path executes).
     #[tokio::test]
-    async fn test_publish_agent_turn_metric_encrypts_with_owner() {
+    async fn turn_metrics_opt_out_skips_only_the_metric_post() {
         let agent_keys = nostr::Keys::generate();
-        let owner_keys = nostr::Keys::generate();
-        let ctx = make_prompt_context_with_owner(&agent_keys, owner_keys.public_key());
+        let owner = nostr::Keys::generate().public_key();
+        let mut ctx = make_prompt_context_with_owner(&agent_keys, owner);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        ctx.rest_client.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/events",
+            axum::routing::post(
+                move |axum::Json(event): axum::Json<serde_json::Value>| async move {
+                    tx.send(event["kind"].as_u64().unwrap()).unwrap();
+                    axum::Json(serde_json::json!({}))
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let usage = crate::usage::TurnUsage {
             session_id: "sess-1".to_string(),
             turn_seq: 1,
@@ -10133,16 +10148,14 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             model: None,
             pricing_identity: None,
         };
-        // Will try to publish and fail (no real relay) but must not panic.
-        publish_agent_turn_metric(
-            &ctx,
-            Some(usage),
-            Some(uuid::Uuid::new_v4()),
-            "sess-1",
-            "turn-1",
-            Some(buzz_core::agent_turn_metric::StopReason::EndTurn),
-        )
-        .await;
+        for enabled in [false, true] {
+            ctx.turn_metrics_enabled = enabled;
+            publish_agent_turn_metric(&ctx, Some(usage.clone()), None, "sess-1", "turn-1", None)
+                .await;
+            assert_eq!(ctx.agent_owner_pubkey, Some(owner));
+            assert_eq!(rx.try_recv().ok(), enabled.then_some(44200));
+        }
+        server.abort();
     }
 
     /// Regression for the control-cancel drain: `publish_agent_turn_metric`
@@ -10481,6 +10494,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             agent_keys: agent_keys.clone(),
             agent_owner_pubkey: owner_pubkey,
             memory_enabled: false,
+            turn_metrics_enabled: true,
             harness_name: "goose".to_string(),
             relay_url: "ws://127.0.0.1:3000".to_string(),
         }
